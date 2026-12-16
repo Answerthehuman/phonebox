@@ -16,5 +16,6 @@ if %errorlevel%==0 (
   timeout /t 4 /nobreak >nul
 )
 rem The lyrics server (tools\lyrics-server.py) next to the agent, if Python is installed; a second copy exits by itself.
-where pythonw >nul 2>nul && start "" /B pythonw "%~dp0tools\lyrics-server.py"
+rem pythonw (python.org, Microsoft Store) or pyw (the Python Install Manager's "py" command), whichever is there.
+where pythonw >nul 2>nul && (start "" /B pythonw "%~dp0tools\lyrics-server.py") || (where pyw >nul 2>nul && start "" /B pyw "%~dp0tools\lyrics-server.py")
 if /I not "%~1"=="/quiet" start "" http://127.0.0.1:8765

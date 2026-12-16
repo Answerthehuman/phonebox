@@ -9,7 +9,8 @@ The Music page shows time-synced lyrics. They come from, in this order:
 4. plain, not time-synced, lyrics from lyrics.ovh, which you can **sync yourself on the phone**.
 
 The library is one SQLite file: `%LOCALAPPDATA%\PhoneBox\lyrics\library.sqlite`. It is yours; nothing about you is sent anywhere,
-only song names, to lrclib.net. Needs Python 3.8+ on the computer (no packages).
+only song names, to lrclib.net. Needs Python 3.8+ on the computer (no packages). With the Python Install Manager (the Microsoft
+Store's current Python) the command is `py` instead of `python` in everything below.
 
 ## The server
 
