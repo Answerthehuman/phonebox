@@ -62,18 +62,30 @@ export function loadLyrics(m) {
   if (m.album) q.set('album_name', m.album);
   if (m.durMs > 0) q.set('duration', String(Math.round(m.durMs / 1000)));
   const p = (async () => {
-    let res = null;
-    try { res = fromRecord(await getJson(`${LRC_HOST}/get?${q}`)); } catch (_) { /* try the search below */ }
+    let res = null, failed = false;
+    try { res = fromRecord(await getJson(`${LRC_HOST}/get?${q}`)); } catch (_) { failed = true; /* try the search below */ }
     if (!res) {
-      const s = new URLSearchParams({ track_name: title, artist_name: artist });
-      const list = await getJson(`${LRC_HOST}/search?${s}`);
-      if (Array.isArray(list)) {
-        // prefer a synced hit whose length is close to the track's
-        const ranked = list.map((r) => ({ r, d: m.durMs > 0 && r.duration ? Math.abs(r.duration * 1000 - m.durMs) : 0, s: r.syncedLyrics ? 0 : 1 }))
-          .sort((a, b) => a.s - b.s || a.d - b.d);
-        for (const { r, d } of ranked) { if (d > 6000) continue; res = fromRecord(r); if (res) break; }
-      }
+      try {
+        const s = new URLSearchParams({ track_name: title, artist_name: artist });
+        const list = await getJson(`${LRC_HOST}/search?${s}`);
+        failed = false;
+        if (Array.isArray(list)) {
+          // prefer a synced hit whose length is close to the track's
+          const ranked = list.map((r) => ({ r, d: m.durMs > 0 && r.duration ? Math.abs(r.duration * 1000 - m.durMs) : 0, s: r.syncedLyrics ? 0 : 1 }))
+            .sort((a, b) => a.s - b.s || a.d - b.d);
+          for (const { r, d } of ranked) { if (d > 6000) continue; res = fromRecord(r); if (res) break; }
+        }
+      } catch (_) { failed = true; }
     }
+    // Fallback when LRCLIB has nothing or cannot be reached (it can be down, or blocked on some networks): lyrics.ovh gives plain,
+    // not time-synced, lyrics. Nothing is remembered about a failed lookup, so the next play tries LRCLIB again.
+    if (!res && artist) {
+      try {
+        const o = await getJson(`https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`);
+        if (o && typeof o.lyrics === 'string' && o.lyrics.trim().length > 20) res = { synced: null, plain: o.lyrics.split(String.fromCharCode(13)).join('').trim(), source: 'lyrics.ovh' };
+      } catch (_) { /* nothing more to try */ }
+    }
+    if (!res && failed) throw new Error('lyrics services unreachable');
     res = res || 'none';
     memo.set(key, res);
     if (res !== 'none') {

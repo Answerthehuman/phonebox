@@ -244,3 +244,10 @@ patch notes of the chat: Windows 11's "Use as a connected camera", Iriun or Droi
 - **Reordering pages**: tested on the phone with real touches (hold, then drag): it works and the order is kept. For slower or shakier
   fingers the hold is now 0.3 s and tolerates 28 px of drift (it was 0.38 s and 10 px), a hint under "Pages" says what to do, and the
   long-press menu is suppressed.
+
+## Patch 12: lyrics fallback
+
+LRCLIB (the lyrics source) can be down or blocked on a network, and the panel then said "No lyrics for this track". The lookup now tries
+LRCLIB (exact match, then search) and, when it finds nothing or cannot be reached, **lyrics.ovh** (plain, not time-synced, lyrics). A lookup that
+failed because nothing could be reached is not remembered, so the next play tries again. Checked with LRCLIB blocked: Coney Island came
+back from lyrics.ovh in about 0.5 s. This is in the phone app, so it needs the new APK on the phone; pulling the repo is not enough.
