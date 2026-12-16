@@ -31,7 +31,7 @@ function parseLrc(text) {
   return out.sort((a, b) => a.t - b.t);
 }
 
-async function getJson(url) {
+async function directJson(url) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 9000);
   try {
@@ -40,6 +40,42 @@ async function getJson(url) {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return await r.json();
   } finally { clearTimeout(timer); }
+}
+
+// A second road to LRCLIB when this phone's network cannot reach it: the computer asks for it (tools/lyrics-relay.py, started by the
+// "pb-lyrics-relay" shortcut). The phone leaves the request in the agent's webhook store and reads the answer from there.
+let relayStarted = 0, directDownAt = 0;
+const RELAY_OK = /^https:\/\/lrclib\.net\/api\/(get|search)\?/;
+async function relayJson(url) {
+  if (!RELAY_OK.test(url)) throw new Error('not relayed');
+  if (Date.now() - relayStarted > 60_000) { relayStarted = Date.now(); api('/run/pb-lyrics-relay', 'POST', 6000).catch(() => {}); }
+  const id = Math.random().toString(36).slice(2, 10);
+  await api('/push/lyrics-req?ttl=40&value=' + encodeURIComponent(JSON.stringify({ id, url })), 'POST', 4000);
+  const t0 = Date.now();
+  while (Date.now() - t0 < 12_000) {
+    await new Promise((r) => setTimeout(r, 500));
+    let item = null;
+    try { item = await api('/push/lyrics-res-' + id, 'GET', 3000); } catch (_) { /* not there yet */ }
+    if (item && item.data) {
+      const d = typeof item.data === 'string' ? JSON.parse(item.data) : item.data;
+      if (d.status === 404) return null;
+      if (d.status >= 400) throw new Error('relay ' + d.status);
+      return JSON.parse(d.body);
+    }
+  }
+  throw new Error('relay timeout');
+}
+
+async function getJson(url) {
+  const lrc = url.startsWith(LRC_HOST);
+  if (lrc && Date.now() - directDownAt < 300_000) {      // the phone could not reach LRCLIB a moment ago: ask the computer first
+    try { return await relayJson(url); } catch (_) { /* then try directly anyway */ }
+  }
+  try { return await directJson(url); } catch (e) {
+    if (!lrc) throw e;
+    directDownAt = Date.now();
+    return await relayJson(url);
+  }
 }
 
 function fromRecord(rec) {
@@ -87,11 +123,12 @@ export function loadLyrics(m) {
     }
     if (!res && failed) throw new Error('lyrics services unreachable');
     res = res || 'none';
-    memo.set(key, res);
-    if (res !== 'none') {
+    // Plain lyrics from the fallback are shown but not remembered, so the next play asks LRCLIB again and gets the time-synced ones.
+    if (!(res !== 'none' && res.source)) memo.set(key, res);
+    if (res !== 'none' && !res.source) {
       const index = store.get('lrc:index', []).filter((k) => k !== key);
       index.push(key);
-      while (index.length > 24) store.set('lrc:' + index.shift(), null);
+      while (index.length > 200) store.set('lrc:' + index.shift(), null);   // synced lyrics already fetched keep working on any network
       store.set('lrc:index', index);
       store.set('lrc:' + key, res);
     }
@@ -450,7 +487,7 @@ W.musicstage = {
           return d;
         }));
       } else {
-        lines.replaceChildren(h('div', 'ms-plain', lyr.plain));
+        lines.replaceChildren(...(lyr.source ? [h('div', 'ms-src', 'Not time-synced: the synced-lyrics service (lrclib.net) could not be reached from this phone.')] : []), h('div', 'ms-plain', lyr.plain));
         lines.style.transform = '';
       }
     };

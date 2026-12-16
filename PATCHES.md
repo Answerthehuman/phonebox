@@ -251,3 +251,17 @@ LRCLIB (the lyrics source) can be down or blocked on a network, and the panel th
 LRCLIB (exact match, then search) and, when it finds nothing or cannot be reached, **lyrics.ovh** (plain, not time-synced, lyrics). A lookup that
 failed because nothing could be reached is not remembered, so the next play tries again. Checked with LRCLIB blocked: Coney Island came
 back from lyrics.ovh in about 0.5 s. This is in the phone app, so it needs the new APK on the phone; pulling the repo is not enough.
+
+## Patch 13: time-synced lyrics even when the phone cannot reach LRCLIB
+
+Time-synced lyrics only come from LRCLIB (the free service the Music page uses); no other service I tried gives synced lyrics that a
+phone page may read. LRCLIB is up (checked), but some networks block it, which showed as "No lyrics". Now there are three roads:
+1. the phone asks LRCLIB directly;
+2. if that fails, the **computer asks for it** (`tools/lyrics-relay.py`, started by the phone through the `pb-lyrics-relay` shortcut, exits after 20
+   idle minutes; it only fetches lrclib.net `get` / `search` URLs and only song title, artist, album and length travel). Tested with the
+   phone-side road blocked: Coney Island and Cruel Summer came back **time-synced** (60 lines each) in about 1 s. This helps when the
+   computer can reach LRCLIB while the phone cannot; if the computer's network blocks it too, only mobile data on the phone will help;
+3. plain, unsynced lyrics from lyrics.ovh, with a note saying they are not synced. These are not remembered, so the next play asks
+   LRCLIB again.
+Synced lyrics already fetched are kept on the phone (the last 200 songs), so they work on any network afterwards.
+Run `python tools/install-shortcuts.py` once on each computer to add the relay shortcut (needs Python on that computer).

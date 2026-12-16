@@ -194,3 +194,5 @@
 .playing .ms-veil { animation: ms-breathe var(--beat, 4s) ease-in-out infinite; }
 .ms-off .ms-veil { animation: none; }
 @keyframes ms-breathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.07); } }
+
+.ms-src { font-size: clamp(10px, 3.4cqh, 12px); font-weight: 600; color: rgba(255, 255, 255, .45); padding-bottom: 1.2cqh; }

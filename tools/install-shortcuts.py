@@ -47,7 +47,10 @@ def build(server_dir):
     bat = {'id': 'pb-mc-server-bat', 'label': 'MC server', 'icon': '🖥', 'color': '#62c554', 'cmd': os.path.join(server_dir, 'start.bat'), 'cwd': server_dir, 'toggle': False}
     stop = {'id': 'pb-mc-stop', 'label': 'MC stop server', 'icon': '⏹', 'color': '#ff453a', 'cmd': py,
             'args': f'"{os.path.join(here, "mc-bridge.py")}" --stop --dir "{server_dir}"', 'toggle': False}
+    relay = {'id': 'pb-lyrics-relay', 'label': 'Lyrics relay', 'icon': '🎤', 'color': '#fa2d48', 'cmd': py,
+             'args': f'"{os.path.join(here, "lyrics-relay.py")}"', 'toggle': False}
     return [
+        relay,
         # ---- Minecraft (Java keys; F3 combinations as in the game's own debug screen)
         key('pb-mc-shot', 'MC screenshot', 'f2'), key('pb-mc-hud', 'MC hide HUD', 'f1'), key('pb-mc-debug', 'MC debug screen', 'f3'),
         key('pb-mc-view', 'MC camera view', 'f5'), key('pb-mc-full', 'MC full screen', 'f11'),
