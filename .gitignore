@@ -19,7 +19,7 @@ android/.kotlin/
 *.p12
 
 # Build output
-dist/
+dist/*
 
 # Local tooling / personal data
 .temp_files/
@@ -58,3 +58,6 @@ font-source/
 
 # Mojang pictures extracted from the installed game (tools/extract-mc-icons.py): local only, never committed
 android/app/src/main/assets/www/mcicons/
+
+# the picture-free build of the patched app is kept in the repository (see README); every other APK stays out
+!dist/*.apk

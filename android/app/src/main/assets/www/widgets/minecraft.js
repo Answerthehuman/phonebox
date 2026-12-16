@@ -60,6 +60,9 @@ W.minecraft = {
   needs: ['state', 'tick', 'push'],
   create(box) {
     box.classList.add('mc');
+    // The game's own pictures (mcicons/) are not part of the copy kept in the repository; without them the page draws plain hearts,
+    // drumsticks and an XP bar instead, and coloured tiles for items.
+    fetch('mcicons/index.json').then((r) => { if (!r.ok) box.classList.add('lite'); }).catch(() => box.classList.add('lite'));
     const status = h('div', 'mc-status');
     const dot = h('i', 'mc-dot'), who = h('b', null, 'Minecraft'), sub = h('small', null, '');
     const serverBtn = h('button', 'mc-chip srv', 'Start server');

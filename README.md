@@ -82,7 +82,18 @@ cd phonebox
 python tools\install-shortcuts.py --no-updates
 ```
 
-**The phone app.** The APK is not in the repository (it is built from the original author's APK and, for the Minecraft page, pictures
+**The phone app, ready to install.** `dist/PhoneBox-0.9.24-apple.apk` is in the repository (MIT licence, like the rest): the patched app
+without the Minecraft pictures, so the Minecraft page draws plain hearts and coloured tiles. After `git pull`, with the phone connected
+by USB and USB debugging on, install it from the `phonebox` folder:
+
+```powershell
+& "$env:LOCALAPPDATA\Android\Sdk\platform-toolsdb.exe" install -r dist\PhoneBox-0.9.24-apple.apk
+```
+
+(If `adb` is elsewhere, use its path; setup prints it.) Or copy the file to the phone and open it there. It is signed with the same key as the
+APK on your phone, so it installs over it and keeps the pairing. A build with the real Minecraft pictures has to be made on a computer that has the game.
+
+**Building it yourself.** The APK is built from the original author's APK (it is built from the original author's APK and, for the Minecraft page, pictures
 from your own game, which are Mojang's and must not be published). Either copy your finished `PhoneBox-0.9.24-apple.apk` to the phone and
 install it, or build it on the computer:
 
