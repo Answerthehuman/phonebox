@@ -87,7 +87,7 @@ without the Minecraft pictures, so the Minecraft page draws plain hearts and col
 by USB and USB debugging on, install it from the `phonebox` folder:
 
 ```powershell
-& "$env:LOCALAPPDATA\Android\Sdk\platform-toolsdb.exe" install -r dist\PhoneBox-0.9.24-apple.apk
+& "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r dist\PhoneBox-0.9.24-apple.apk
 ```
 
 (If `adb` is elsewhere, use its path; setup prints it.) Or copy the file to the phone and open it there. It is signed with the same key as the
