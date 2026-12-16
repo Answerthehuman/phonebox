@@ -1,0 +1,15 @@
+feature,area,priority,original,clone,notes
+Lyrics follow playback with the current line highlighted,lyrics view,must,yes,yes,Patch 1
+Tap a line to seek there,lyrics view,must,yes,yes,Patch 1
+Hide controls for full-screen lyrics,lyrics view,should,yes,yes,Patch 1
+Word-by-word highlight when word timing exists,lyrics view,should,yes,yes,rich LRC word stamps
+Show where the lyrics come from,lyrics view,should,yes,yes,footer under the last line
+Make synced lyrics by tapping along,sync editor,must,yes,yes,phone sync editor
+Undo a tap and restart a sync,sync editor,must,yes,yes,
+Save synced lyrics so every device gets them,library,must,yes,yes,computer library through the agent; phone keeps an outbox
+Re-sync a song with wrong timing,sync editor,should,yes,yes,Sync again
+Lyrics for songs in your playlists ahead of time,library,should,no,yes,lyrics-library.py fetch
+Translations,lyrics view,could,yes,skip,needs a translation service
+Share a lyrics card,sharing,could,yes,no,
+Public contribution with review and ranks,community,could,yes,skip,their community is not part of what can be rebuilt
+Licensed lyrics catalogue,content,could,yes,skip,their content; licence it or leave it

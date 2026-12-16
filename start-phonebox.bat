@@ -15,4 +15,6 @@ if %errorlevel%==0 (
   start "" /D "%APPDIR%" "%APPDIR%\PhoneBoxAgent.exe"
   timeout /t 4 /nobreak >nul
 )
+rem The lyrics server (tools\lyrics-server.py) next to the agent, if Python is installed; a second copy exits by itself.
+where pythonw >nul 2>nul && start "" /B pythonw "%~dp0tools\lyrics-server.py"
 if /I not "%~1"=="/quiet" start "" http://127.0.0.1:8765

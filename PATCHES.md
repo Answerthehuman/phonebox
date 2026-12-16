@@ -265,3 +265,23 @@ phone page may read. LRCLIB is up (checked), but some networks block it, which s
    LRCLIB again.
 Synced lyrics already fetched are kept on the phone (the last 200 songs), so they work on any network afterwards.
 Run `python tools/install-shortcuts.py` once on each computer to add the relay shortcut (needs Python on that computer).
+
+## Patch 14: your own lyrics library, sync lyrics on the phone, word-by-word highlight
+
+- **Lyrics server on the computer** (`tools/lyrics-server.py`, `tools/lyrics/`): an LRCLIB-compatible API on port 8766 next to the agent
+  (8765), backed by a SQLite library. It replaces the relay: the phone's requests through the agent are answered from the library first and
+  from lrclib.net after that, and what it fetches is kept. `tools/lyrics-relay.py` stays as a wrapper so the existing shortcut works;
+  `start-phonebox.bat` starts it with the agent when Python is installed.
+- **Lyrics for your playlists ahead of time** (`tools/lyrics-library.py`): reads your Spotify playlists and Liked Songs (its own read-only
+  sign-in; the agent's Spotify connection has no playlist rights), a CSV or Spotify's data download, and asks lrclib.net once per song.
+  Also imports and exports `.lrc` files. No bulk dumps.
+- **Sync editor on the phone**: "Sync these lyrics" under plain lyrics, "Sync again" under synced ones. Tap along as the song plays; Save
+  keeps them on the phone and sends them to the library in parts (the agent only takes values in the URL), with an outbox when the computer
+  is not reachable. Your syncs are preferred over LRCLIB's.
+- **Word-by-word highlight** for lyrics with word timing (rich LRC `<mm:ss.xx>` stamps); a line under the lyrics says where they came from.
+- The lookup asks the computer first once it has answered (its library comes first); songs LRCLIB lacks are checked against the library too,
+  skipped for 10 minutes after the computer did not answer, so songs with no lyrics anywhere do not wait every time.
+- Fixed: the empty message layer over the lyrics swallowed taps on plain lyrics.
+- Checked here: `python tools/test-lyrics.py` (12 tests, stand-in LRCLIB and agent), and the panel in the web demo (word highlight, the
+  editor from plain lyrics to saved synced lines). **Not yet checked on the phone, against the real agent, lrclib.net or Spotify.**
+  Needs the new APK on the phone for the phone-side parts. How to use it: [docs/LYRICS.md](docs/LYRICS.md).

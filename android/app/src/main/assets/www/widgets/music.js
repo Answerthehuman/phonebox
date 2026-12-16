@@ -4,6 +4,8 @@
 //
 // Lyrics come from LRCLIB (https://lrclib.net, free, no account): when a track plays, its title, artist, album and
 // length are looked up there. Nothing else leaves the phone. Radio streams are never looked up.
+// Your own lyrics library on the computer (tools/lyrics-server.py, reached through the agent) is asked too: it answers from songs
+// fetched for your playlists, .lrc files and lyrics you synced here with the sync editor, and keeps what it fetches.
 import { toast, API, D, api, averageColor, emit, fmtTime, h, haptic, media, safeFetch, setArtColor, streaming, setMediaState, setVolDragging, store, t, volDragging } from '../main.js';
 import { W } from '../registry.js';
 import { deckCommand, deckState, integrationCommand, invalidateDeckState } from './controls.js';
@@ -20,16 +22,30 @@ const cleanTitle = (s) => String(s || '')
   .trim();
 const cleanArtist = (s) => String(s || '').split(/\s*(?:,|&|;|\bfeat\.?|\bft\.?|\bx\b)\s*/i)[0].trim();
 
-function parseLrc(text) {
+const stampMs = (mm, ss) => (+mm * 60 + parseFloat(ss.replace(':', '.'))) * 1000;
+// Rich LRC: "<mm:ss.xx>" before a word gives that word's own time, for word-by-word highlighting.
+function lrcWords(body) {
+  if (!/<\d+:\d+(?:[.:]\d+)?>/.test(body)) return null;
+  const words = [];
+  for (const m of body.matchAll(/<(\d+):(\d+(?:[.:]\d+)?)>([^<]*)/g)) {
+    for (const w of m[3].split(/\s+/).filter(Boolean)) words.push({ t: stampMs(m[1], m[2]), w });
+  }
+  return words.length ? words : null;
+}
+export function parseLrc(text) {
   const out = [];
   for (const raw of String(text || '').split(/\r?\n/)) {
     const stamps = [...raw.matchAll(/\[(\d+):(\d+(?:[.:]\d+)?)\]/g)];
     if (!stamps.length) continue;
-    const line = raw.replace(/\[[^\]]*\]/g, '').trim();
-    for (const m of stamps) out.push({ t: (+m[1] * 60 + parseFloat(m[2].replace(':', '.'))) * 1000, text: line });
+    const body = raw.replace(/\[[^\]]*\]/g, '');
+    const line = body.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+    const words = stamps.length === 1 ? lrcWords(body) : null;   // a repeated line's word times belong to its first stamp only
+    for (const m of stamps) out.push(words ? { t: stampMs(m[1], m[2]), text: line, words } : { t: stampMs(m[1], m[2]), text: line });
   }
   return out.sort((a, b) => a.t - b.t);
 }
+const lrcStamp = (ms) => { const s = Math.max(0, ms) / 1000, m = Math.floor(s / 60); return `[${String(m).padStart(2, '0')}:${(s - m * 60).toFixed(2).padStart(5, '0')}]`; };
+export const buildLrc = (lines) => lines.map((l) => `${lrcStamp(l.t)} ${l.text || ''}`.trimEnd()).join('\n') + '\n';
 
 async function directJson(url) {
   const ctl = new AbortController();
@@ -44,31 +60,40 @@ async function directJson(url) {
 
 // A second road to LRCLIB when this phone's network cannot reach it: the computer asks for it (tools/lyrics-relay.py, started by the
 // "pb-lyrics-relay" shortcut). The phone leaves the request in the agent's webhook store and reads the answer from there.
-let relayStarted = 0, directDownAt = 0;
+// The computer side is the lyrics server (tools/lyrics-server.py; the shortcut keeps its old name): it answers from your library first.
+let relayStarted = 0, directDownAt = 0, relayAliveAt = 0, relayQuietAt = 0;
 const RELAY_OK = /^https:\/\/lrclib\.net\/api\/(get|search)\?/;
-async function relayJson(url) {
-  if (!RELAY_OK.test(url)) throw new Error('not relayed');
-  if (Date.now() - relayStarted > 60_000) { relayStarted = Date.now(); api('/run/pb-lyrics-relay', 'POST', 6000).catch(() => {}); }
-  const id = Math.random().toString(36).slice(2, 10);
-  await api('/push/lyrics-req?ttl=40&value=' + encodeURIComponent(JSON.stringify({ id, url })), 'POST', 4000);
+const rid = () => Math.random().toString(36).slice(2, 10);
+const startRelay = () => { if (Date.now() - relayStarted > 60_000) { relayStarted = Date.now(); api('/run/pb-lyrics-relay', 'POST', 6000).catch(() => {}); } };
+async function relayAsk(req, wait = 12_000) {
+  startRelay();
+  await api('/push/lyrics-req?ttl=40&value=' + encodeURIComponent(JSON.stringify(req)), 'POST', 4000);
   const t0 = Date.now();
-  while (Date.now() - t0 < 12_000) {
+  while (Date.now() - t0 < wait) {
     await new Promise((r) => setTimeout(r, 500));
     let item = null;
-    try { item = await api('/push/lyrics-res-' + id, 'GET', 3000); } catch (_) { /* not there yet */ }
+    try { item = await api('/push/lyrics-res-' + req.id, 'GET', 3000); } catch (_) { /* not there yet */ }
     if (item && item.data) {
+      relayAliveAt = Date.now();
       const d = typeof item.data === 'string' ? JSON.parse(item.data) : item.data;
       if (d.status === 404) return null;
       if (d.status >= 400) throw new Error('relay ' + d.status);
-      return JSON.parse(d.body);
+      return d.body ? JSON.parse(d.body) : null;
     }
   }
+  relayQuietAt = Date.now();
   throw new Error('relay timeout');
 }
+async function relayJson(url, wait) {
+  if (!RELAY_OK.test(url)) throw new Error('not relayed');
+  return relayAsk({ id: rid(), url }, wait);
+}
+const relayAlive = () => Date.now() - relayAliveAt < 600_000;
 
 async function getJson(url) {
   const lrc = url.startsWith(LRC_HOST);
-  if (lrc && Date.now() - directDownAt < 300_000) {      // the phone could not reach LRCLIB a moment ago: ask the computer first
+  // The computer answered a moment ago (its library comes first), or the phone could not reach LRCLIB: ask the computer first.
+  if (lrc && (relayAlive() || Date.now() - directDownAt < 300_000)) {
     try { return await relayJson(url); } catch (_) { /* then try directly anyway */ }
   }
   try { return await directJson(url); } catch (e) {
@@ -78,18 +103,70 @@ async function getJson(url) {
   }
 }
 
+// Lyrics synced on this phone go to the library on the computer. The agent takes values in the URL only (up to 8 KB a request), so
+// the record travels in parts of about 5 KB. Saves that could not be delivered wait in an outbox and are sent with the next lookup.
+async function sendToComputer(rec) {
+  const id = rid(), text = JSON.stringify(rec), parts = [];
+  let cur = '', len = 0;
+  for (const ch of text) {
+    const n = encodeURIComponent(JSON.stringify(ch).slice(1, -1)).length;
+    if (len + n > 4800 && cur) { parts.push(cur); cur = ''; len = 0; }
+    cur += ch; len += n;
+  }
+  parts.push(cur);
+  startRelay();
+  for (let i = 0; i < parts.length; i++) {
+    await api(`/push/lyrics-save-${id}-${i}?ttl=120&value=` + encodeURIComponent(JSON.stringify({ t: parts[i] })), 'POST', 4000);
+  }
+  return relayAsk({ id, op: 'save', parts: parts.length }, 15_000);
+}
+let outboxBusy = false;
+export async function flushOutbox() {
+  if (outboxBusy) return;
+  const box = store.get('lrc:outbox', []);
+  if (!box.length) return;
+  outboxBusy = true;
+  try {
+    while (box.length) { await sendToComputer(box[0]); box.shift(); store.set('lrc:outbox', box); }
+  } catch (_) { /* the computer is not reachable now: try again later */ } finally { outboxBusy = false; }
+}
+
+// origin: 'user' (synced by you), 'file' (an .lrc file in your library), 'lrclib'
 function fromRecord(rec) {
   if (!rec) return null;
+  const origin = rec.source || 'lrclib';
   const synced = rec.syncedLyrics ? parseLrc(rec.syncedLyrics) : null;
-  if (synced && synced.length) return { synced, plain: null };
-  if (rec.plainLyrics) return { synced: null, plain: String(rec.plainLyrics) };
+  if (synced && synced.length) return { synced, plain: null, origin };
+  if (rec.plainLyrics) return { synced: null, plain: String(rec.plainLyrics), origin };
   return null;
+}
+
+const lyricsKey = (m) => `${cleanArtist(m.artist)}|${cleanTitle(m.title)}|${Math.round((m.durMs || 0) / 1000)}`.toLowerCase();
+function remember(key, res) {
+  memo.set(key, res);
+  const index = store.get('lrc:index', []).filter((k) => k !== key);
+  index.push(key);
+  while (index.length > 200) store.set('lrc:' + index.shift(), null);   // synced lyrics already fetched keep working on any network
+  store.set('lrc:index', index);
+  store.set('lrc:' + key, res);
+}
+
+/** Lyrics synced with the sync editor: shown at once, kept on the phone, and sent to the library on the computer. */
+export function saveSynced(m, lines) {
+  const key = lyricsKey(m);
+  const synced = lines.map((l) => ({ t: l.t, text: l.text }));
+  remember(key, { synced, plain: null, origin: 'user' });
+  const rec = { trackName: cleanTitle(m.title), artistName: cleanArtist(m.artist), albumName: m.album || '',
+    duration: m.durMs > 0 ? Math.round(m.durMs / 100) / 10 : null, syncedLyrics: buildLrc(synced) };
+  store.set('lrc:outbox', [...store.get('lrc:outbox', []).filter((r) => !(r.trackName === rec.trackName && r.artistName === rec.artistName)), rec].slice(-50));
+  return flushOutbox();
 }
 
 export function loadLyrics(m) {
   const title = cleanTitle(m.title), artist = cleanArtist(m.artist);
   if (!title || m.app === 'Internet Radio') return Promise.resolve('none');
-  const key = `${artist}|${title}|${Math.round((m.durMs || 0) / 1000)}`.toLowerCase();
+  const key = lyricsKey(m);
+  flushOutbox();
   if (memo.has(key)) return Promise.resolve(memo.get(key));
   const saved = store.get('lrc:' + key, null);
   if (saved) { memo.set(key, saved); return Promise.resolve(saved); }
@@ -115,6 +192,11 @@ export function loadLyrics(m) {
     }
     // Fallback when LRCLIB has nothing or cannot be reached (it can be down, or blocked on some networks): lyrics.ovh gives plain,
     // not time-synced, lyrics. Nothing is remembered about a failed lookup, so the next play tries LRCLIB again.
+    // Nothing on LRCLIB: your library on the computer may still have it (an .lrc file, or a song you synced on another phone).
+    // (Skipped for 10 minutes after the computer did not answer, so songs without lyrics do not wait every time.)
+    if (!res && !relayAlive() && Date.now() - relayQuietAt > 600_000) {
+      try { res = fromRecord(await relayJson(`${LRC_HOST}/get?${q}`, 5000)); } catch (_) { /* no lyrics server running */ }
+    }
     if (!res && artist) {
       try {
         const o = await getJson(`https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`);
@@ -125,13 +207,7 @@ export function loadLyrics(m) {
     res = res || 'none';
     // Plain lyrics from the fallback are shown but not remembered, so the next play asks LRCLIB again and gets the time-synced ones.
     if (!(res !== 'none' && res.source)) memo.set(key, res);
-    if (res !== 'none' && !res.source) {
-      const index = store.get('lrc:index', []).filter((k) => k !== key);
-      index.push(key);
-      while (index.length > 200) store.set('lrc:' + index.shift(), null);   // synced lyrics already fetched keep working on any network
-      store.set('lrc:index', index);
-      store.set('lrc:' + key, res);
-    }
+    if (res !== 'none' && !res.source) remember(key, res);
     return res;
   })().finally(() => pending.delete(key));
   pending.set(key, p);
@@ -233,6 +309,17 @@ W.musicstage = {
           <div class="ms-artist">${t('w.startOnPc')}</div>
         </div>
         <div class="ms-lyrics" aria-live="off"><div class="ms-lines"></div><div class="ms-note"></div></div>
+        <div class="ms-sync" hidden>
+          <div class="ms-sy-head"><b>Sync lyrics</b><span class="ms-sy-count"></span><button class="ms-sy-x" aria-label="Close">✕</button></div>
+          <div class="ms-sy-hint"></div>
+          <div class="ms-sy-lines"><div class="ms-sy-prev"></div><div class="ms-sy-cur"></div><div class="ms-sy-next"></div></div>
+          <div class="ms-sy-bar">
+            <button class="ms-sy-btn" data-sy="restart">Start over</button>
+            <button class="ms-sy-btn" data-sy="undo">Undo</button>
+            <button class="ms-sy-btn main" data-sy="tap">Tap</button>
+            <button class="ms-sy-btn main" data-sy="save" hidden>Save</button>
+          </div>
+        </div>
         <div class="ms-queue"><div class="ms-qlist"></div><div class="ms-note ms-qnote"></div></div>
         <div class="ms-dock">
           <div class="ms-prog"><span class="ms-pos">0:00</span><div class="ms-bar2"><div class="ms-fill"></div></div><span class="ms-dur">0:00</span></div>
@@ -475,7 +562,7 @@ W.musicstage = {
       lyrics.classList.toggle('plain', !lyr.synced);
       if (lyr.synced) {
         lines.replaceChildren(...lyr.synced.map((l, i) => {
-          const d = h('div', 'ms-line', l.text || '♪');
+          const d = l.words ? h('div', 'ms-line words', ...l.words.map((w) => h('span', 'ms-w', w.w + ' '))) : h('div', 'ms-line', l.text || '♪');
           if (!l.text) d.classList.add('gap');
           d.addEventListener('click', async (e) => {
             if (d.classList.contains('now')) return;   // the line being sung: the tap hides/shows the controls instead
@@ -485,12 +572,22 @@ W.musicstage = {
             try { await api('/media/seek?ms=' + Math.round(l.t), 'POST'); } catch (_) {}
           });
           return d;
-        }));
+        }), footer());
       } else {
-        lines.replaceChildren(...(lyr.source ? [h('div', 'ms-src', 'Not time-synced: the synced-lyrics service (lrclib.net) could not be reached from this phone.')] : []), h('div', 'ms-plain', lyr.plain));
+        lines.replaceChildren(...(lyr.source ? [h('div', 'ms-src', 'Not time-synced: the synced-lyrics service (lrclib.net) could not be reached from this phone.')] : []),
+          syncButton('Sync these lyrics', 'ms-syncbtn top'), h('div', 'ms-plain', lyr.plain), footer());
         lines.style.transform = '';
       }
     };
+    // where the lyrics came from, and a way to (re)time them
+    const ORIGIN = { user: 'Synced by you', file: 'From your lyrics library', lrclib: 'Lyrics from LRCLIB', 'lyrics.ovh': 'Lyrics from lyrics.ovh' };
+    const syncButton = (label, cls) => {
+      const b = h('button', cls || 'ms-syncbtn', label);
+      b.type = 'button';
+      b.addEventListener('click', (e) => { e.stopPropagation(); openSync(); });
+      return b;
+    };
+    const footer = () => h('div', 'ms-lfoot', h('span', null, ORIGIN[lyr.source || lyr.origin] || ''), syncButton(lyr.synced ? 'Sync again' : 'Sync these lyrics'));
     const follow = (force) => {
       if (!lyr || lyr === 'none' || !lyr.synced || !media) return;
       const pos = media.posMs + (media.playing ? performance.now() - media.at : 0) + 250; // a hair early reads better
@@ -498,6 +595,11 @@ W.musicstage = {
       const L = lyr.synced;
       let lo = 0, hi = L.length - 1;
       while (lo <= hi) { const mid = (lo + hi) >> 1; if (L[mid].t <= pos) { i = mid; lo = mid + 1; } else hi = mid - 1; }
+      const cur = L[i];
+      if (cur && cur.words && lines.children[i]) {
+        const spans = lines.children[i].children;
+        for (let k = 0; k < spans.length && k < cur.words.length; k++) spans[k].classList.toggle('sung', cur.words[k].t <= pos);
+      }
       if (i === active && !force) return;
       const prev = active;
       active = i;
@@ -516,6 +618,73 @@ W.musicstage = {
       const y = el.offsetTop + el.offsetHeight / 2 - view * 0.34;
       lines.style.transform = `translateY(${-Math.max(0, y)}px)`;
     };
+
+    // ---- sync editor: tap once when each line starts, while the song plays. The tap is taken a little early (people tap late).
+    const sy = q('.ms-sync'), syCur = q('.ms-sy-cur'), syPrev = q('.ms-sy-prev'), syNext = q('.ms-sy-next');
+    const syHint = q('.ms-sy-hint'), syCount = q('.ms-sy-count');
+    const REACTION = 180;
+    let syLines = [], syTimes = [], syFor = '';
+    const nowPos = () => (media ? media.posMs + (media.playing ? performance.now() - media.at : 0) : 0);
+    const paintSync = () => {
+      const n = syTimes.length, done = n >= syLines.length;
+      syPrev.textContent = n ? syLines[n - 1] : '';
+      syCur.textContent = done ? 'All lines are timed' : syLines[n];
+      syNext.textContent = done ? '' : syLines[n + 1] || '';
+      syCount.textContent = `${n} / ${syLines.length}`;
+      syHint.textContent = done ? 'Save keeps them on this phone and in your lyrics library on the computer.'
+        : n ? 'Tap the moment the big line starts.' : (media?.canSeek ? 'Start over plays the song from the beginning. ' : 'Play the song from the beginning. ') + 'Then tap the moment the big line starts.';
+      q('[data-sy="tap"]').hidden = done;
+      q('[data-sy="save"]').hidden = !done;
+      q('[data-sy="undo"]').disabled = !n;
+    };
+    const openSync = () => {
+      const m = D.state?.media;
+      if (!m || !lyr || lyr === 'none') return;
+      syLines = lyr.synced ? lyr.synced.map((l) => l.text).filter(Boolean) : String(lyr.plain || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+      if (!syLines.length) return;
+      haptic();
+      syTimes = []; syFor = lyricKey;
+      sy.hidden = false; box.classList.add('ms-syncing');
+      paintSync();
+    };
+    const closeSync = () => { sy.hidden = true; box.classList.remove('ms-syncing'); syTimes = []; };
+    const seekTo = async (ms) => {
+      if (!media?.canSeek) return;
+      media.posMs = Math.max(0, ms); media.at = performance.now();
+      try { await api('/media/seek?ms=' + Math.round(Math.max(0, ms)), 'POST'); } catch (_) {}
+    };
+    q('.ms-sy-x').addEventListener('click', (e) => { e.stopPropagation(); haptic(); closeSync(); });
+    sy.addEventListener('click', (e) => e.stopPropagation());
+    q('[data-sy="restart"]').addEventListener('click', () => { haptic(); syTimes = []; paintSync(); seekTo(0); });
+    q('[data-sy="undo"]').addEventListener('click', () => {
+      if (!syTimes.length) return;
+      haptic();
+      const t0 = syTimes.pop();
+      paintSync();
+      seekTo(t0 - 3000);                               // back a little before that line, to tap it again
+    });
+    // pointerdown, not click: a tap counts the moment the finger lands
+    q('[data-sy="tap"]').addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (!media?.playing) { toast('Play the song first', 'err'); return; }
+      if (syTimes.length >= syLines.length) return;
+      const t = Math.max(0, nowPos() - REACTION);
+      if (syTimes.length && t <= syTimes[syTimes.length - 1]) return;   // a double tap
+      haptic();
+      syTimes.push(t);
+      paintSync();
+    });
+    q('[data-sy="save"]').addEventListener('click', async () => {
+      const m = D.state?.media;
+      if (!m || syFor !== lyricKey) { toast('The song changed: sync it again', 'err'); closeSync(); return; }
+      haptic();
+      const synced = syLines.map((text, i) => ({ t: syTimes[i], text }));
+      lyr = { synced, plain: null, origin: 'user' };
+      closeSync(); buildLines(); follow(true);
+      toast('Synced lyrics saved', 'ok');
+      await saveSynced(m, synced);
+      if (store.get('lrc:outbox', []).length) toast('Kept on this phone; the computer gets them when its lyrics server runs');
+    });
 
     // ---- queue (Spotify, through the agent's Control Deck integration)
     const qlist = q('.ms-qlist'), qnote = q('.ms-qnote');
@@ -547,6 +716,7 @@ W.musicstage = {
     const syncLyrics = (m) => {
       const key = m ? `${m.title}|${m.artist}|${m.durMs}` : '';
       if (key === lyricKey) return;
+      if (key !== syFor && !sy.hidden) closeSync();
       lyricKey = key; lyr = null; active = -2; lines.style.transform = ''; ivs = []; hist = []; lastOn = 0; beatDur = 0; box.style.removeProperty('--beat');
       if (!m) return showNote('');
       if (m.app === 'Internet Radio') { lyr = 'none'; return showNote('Live radio'); }
