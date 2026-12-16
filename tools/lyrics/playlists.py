@@ -3,7 +3,7 @@ Where the song lists come from, so lyrics are fetched only for songs you listen 
 
 * Spotify, with your own Spotify app (the same Client ID PhoneBox's settings use is fine). PhoneBox's own Spotify connection
   cannot read playlists (it only asked for playback rights), so this signs in once more with read-only rights:
-  playlist-read-private, playlist-read-collaborative, user-library-read. The sign-in is PKCE (no client secret), and the token is
+  playlist-read-private, playlist-read-collaborative, user-library-read, user-read-currently-playing. The sign-in is PKCE (no client secret), and the token is
   kept next to the library (spotify-token.json). Add http://127.0.0.1:8767/callback to the app's Redirect URIs in
   developer.spotify.com first.
 * A CSV file, for example from Exportify, or any CSV with title / artist / album / duration columns.
@@ -17,8 +17,10 @@ from pathlib import Path
 from .store import data_dir
 
 REDIRECT = 'http://127.0.0.1:8767/callback'
-SCOPES = 'playlist-read-private playlist-read-collaborative user-library-read'
-API = 'https://api.spotify.com/v1/'
+# read-only: your playlists, Liked Songs, and which playlist is playing (to fetch its lyrics ahead of time)
+SCOPES = 'playlist-read-private playlist-read-collaborative user-library-read user-read-currently-playing'
+API = os.environ.get('PHONEBOX_SPOTIFY_API', 'https://api.spotify.com/v1/')                  # changeable for tests
+ACCOUNTS = os.environ.get('PHONEBOX_SPOTIFY_ACCOUNTS', 'https://accounts.spotify.com')
 
 
 # ------------------------------------------------------------------ Spotify
@@ -61,7 +63,7 @@ class Spotify:
             pass
 
     def _token_request(self, fields):
-        req = urllib.request.Request('https://accounts.spotify.com/api/token', data=urllib.parse.urlencode(fields).encode(),
+        req = urllib.request.Request(ACCOUNTS + '/api/token', data=urllib.parse.urlencode(fields).encode(),
                                      headers={'Content-Type': 'application/x-www-form-urlencoded'})
         with urllib.request.urlopen(req, timeout=15) as r:
             return json.loads(r.read().decode('utf-8'))
@@ -115,7 +117,7 @@ class Spotify:
         return self.tok['access_token']
 
     def call(self, path_or_url):
-        url = path_or_url if path_or_url.startswith('https://') else API + path_or_url
+        url = path_or_url if path_or_url.startswith(('https://', 'http://')) else API + path_or_url
         for attempt in range(4):
             req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + self.token()})
             try:
@@ -149,6 +151,33 @@ class Spotify:
             items = list(self.pages(f'playlists/{pid}/tracks?limit=50'))
         return [s for s in (_song(i.get('item') or i.get('track')) for i in items) if s]
 
+    def signed_in(self):
+        return bool(self.tok and self.tok.get('refresh_token') and self.client_id)
+
+    def can_see_playing(self):
+        return 'user-read-currently-playing' in str((self.tok or {}).get('scope', ''))
+
+    def playing_context(self):
+        """(kind, id) of what is playing: ('playlist', id), ('album', id), ('collection', None) for Liked Songs, or None."""
+        req = urllib.request.Request(API + 'me/player/currently-playing', headers={'Authorization': 'Bearer ' + self.token()})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            if r.status == 204:
+                return None
+            data = json.loads(r.read().decode('utf-8') or 'null') or {}
+        uri = ((data.get('context') or {}).get('uri') or '')
+        m = re.match(r'spotify:(?:user:[^:]+:)?(playlist|album|collection)(?::([A-Za-z0-9]{22}))?', uri)
+        return (m.group(1), m.group(2)) if m else None
+
+    def album_songs(self, aid):
+        album = self.call(f'albums/{aid}')
+        out = []
+        for t in self.pages(f'albums/{aid}/tracks?limit=50'):
+            t = dict(t, album={'name': album.get('name', '')})
+            s = _song(t)
+            if s:
+                out.append(s)
+        return out
+
     def liked_songs(self):
         return [s for s in (_song(i.get('track')) for i in self.pages('me/tracks?limit=50')) if s]
 
@@ -164,6 +193,27 @@ def _song(t):
 def playlist_id(text):
     m = re.search(r'playlist[/:]([A-Za-z0-9]{22})', text or '')
     return m.group(1) if m else (text if re.fullmatch(r'[A-Za-z0-9]{22}', text or '') else None)
+
+
+# ------------------------------------------------------------------ playlists kept filled at all times
+def _watch_file():
+    return data_dir() / 'watched-playlists.json'
+
+
+def watched():
+    """[{id, name}] of the playlists whose lyrics are kept in the library at all times ('liked' = Liked Songs)."""
+    try:
+        return json.loads(_watch_file().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+
+
+def set_watched(items):
+    _watch_file().write_text(json.dumps(items, indent=1, ensure_ascii=False), encoding='utf-8')
+
+
+def songs_of(sp, item_id):
+    return sp.liked_songs() if item_id == 'liked' else sp.playlist_songs(item_id)
 
 
 # ------------------------------------------------------------------ files

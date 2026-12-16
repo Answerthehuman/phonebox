@@ -6,6 +6,8 @@ one request per second; songs it does not have are not asked again for 14 days.
 
     python tools/lyrics-library.py spotify-login [--client-id ID]    # once; read-only rights, see tools/lyrics/playlists.py
     python tools/lyrics-library.py playlists                         # your playlists with their ids
+    python tools/lyrics-library.py choose                            # pick the playlists whose lyrics are kept at all times
+    python tools/lyrics-library.py choose --set "Road trip" liked    # the same without questions ("liked" = Liked Songs)
     python tools/lyrics-library.py fetch --playlist "Road trip" --playlist 37i9dQZF1DXcBWIGoYBM5M --liked
     python tools/lyrics-library.py fetch --all-playlists
     python tools/lyrics-library.py fetch --csv exportify.csv --export Playlist1.json
@@ -73,6 +75,10 @@ def main():
     s.add_argument('--no-browser', action='store_true')
     s = sub.add_parser('playlists')
     s.add_argument('--client-id')
+    s = sub.add_parser('choose')
+    s.add_argument('--client-id')
+    s.add_argument('--set', nargs='*', metavar='PLAYLIST', help='names, links or ids; "liked" for Liked Songs; nothing clears the list')
+    s.add_argument('--no-fetch', action='store_true', help='do not fetch their lyrics now (the server does it within 6 hours)')
     s = sub.add_parser('fetch')
     add_sources(s)
     s.add_argument('--retry', action='store_true', help='also ask again for songs not found in the last 14 days')
@@ -97,6 +103,44 @@ def main():
     if a.cmd == 'playlists':
         for p in pl.Spotify(a.client_id).playlists():
             print(f"{p['id']}  {p['name']}  ({p['tracks'] if p['tracks'] is not None else '?'} songs)")
+        return
+    if a.cmd == 'choose':
+        sp = pl.Spotify(a.client_id)
+        mine = sp.playlists()
+        if a.set is not None:
+            picked = []
+            for n in a.set:
+                if n.lower() in ('liked', 'liked songs'):
+                    picked.append({'id': 'liked', 'name': 'Liked Songs'})
+                    continue
+                pid = pl.playlist_id(n)
+                hit = [p for p in mine if p['id'] == pid] if pid else \
+                    ([p for p in mine if p['name'].lower() == n.lower()] or [p for p in mine if n.lower() in p['name'].lower()])
+                if not hit and not pid:
+                    raise SystemExit(f'No playlist called "{n}". Run "playlists" to see the names.')
+                picked.append({'id': hit[0]['id'] if hit else pid, 'name': hit[0]['name'] if hit else pid})
+        else:
+            now = {x['id'] for x in pl.watched()}
+            print(' 0. Liked Songs' + ('  (kept)' if 'liked' in now else ''))
+            for i, p in enumerate(mine, 1):
+                print(f'{i:>2}. {p["name"]}  ({p["tracks"] if p["tracks"] is not None else "?"} songs)' + ('  (kept)' if p['id'] in now else ''))
+            ans = input('Numbers of the playlists to keep filled at all times, separated by commas (Enter keeps the list as it is): ').strip()
+            if not ans:
+                return
+            picked = []
+            for x in ans.replace(' ', '').split(','):
+                if x.isdigit() and int(x) == 0:
+                    picked.append({'id': 'liked', 'name': 'Liked Songs'})
+                elif x.isdigit() and 1 <= int(x) <= len(mine):
+                    picked.append({'id': mine[int(x) - 1]['id'], 'name': mine[int(x) - 1]['name']})
+        pl.set_watched(picked)
+        print('Kept filled at all times: ' + (', '.join(p['name'] for p in picked) or 'nothing'))
+        if picked and not a.no_fetch:
+            lib = Library(a.db)
+            songs = pl.dedupe([s for p in picked for s in pl.songs_of(sp, p['id'])])
+            print(f'{len(songs)} songs. Fetching what the library does not have yet...')
+            n = fetch_songs(lib, songs)
+            print(f"Done. Already there: {n['had']}, new synced: {n['synced']}, plain only: {n['plain']}, not found: {n['none']}, failed: {n['failed']}")
         return
     lib = Library(a.db)
     if a.cmd == 'stats':

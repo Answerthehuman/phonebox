@@ -30,6 +30,8 @@ def fetch_songs(lib, songs, retry_days=14, log=print):
         if rec and rec.get('id') is not None and (rec.get('syncedLyrics') or rec.get('plainLyrics') or rec.get('instrumental')):
             lib.put(rec, 'lrclib', rec['id'])
             kind = 'synced' if rec.get('syncedLyrics') else 'plain'
+            if kind == 'plain':
+                lib.note_miss(title, artist, dur)       # no synced version yet: ask again in 14 days, not on every run
             n[kind] += 1
             log(f'{tag}: {kind}' + ('' if kind == 'synced' else ' only (sync it on the phone)'))
         else:

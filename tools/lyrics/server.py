@@ -16,7 +16,7 @@ The PhoneBox lyrics server: runs on the computer next to the agent (which is on 
 Every answer comes from the library first. When the library has nothing, lrclib.net is asked (unless --offline) and what it returns
 is kept, so the library fills up with the songs you actually play. Nothing about you is sent or logged: only song names travel.
 """
-import json, re, socket, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import json, os, re, socket, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import upstream
@@ -86,6 +86,12 @@ class Service:
 
 
 # ------------------------------------------------------------------ HTTP
+class Server(ThreadingHTTPServer):
+    # On Windows, SO_REUSEADDR lets a second program bind a port that is in use; a second copy must fail to start instead.
+    allow_reuse_address = os.name != 'nt'
+    daemon_threads = True
+
+
 def make_handler(svc):
     class H(BaseHTTPRequestHandler):
         server_version = 'PhoneBoxLyrics/1'
@@ -223,22 +229,117 @@ class Relay:
             stop.wait(0.4)
 
 
-def serve(lib=None, port=PORT, lan=False, offline=False, relay=True, idle_exit=0, agent=AGENT):
-    lock = socket.socket()
+# ------------------------------------------------------------------ fetching ahead of time
+class Prefetcher:
+    """Keeps the library ahead of what you listen to, in the background, one lrclib.net request a second at most:
+    - the agent's Spotify queue (the next songs, through PhoneBox's own Spotify connection: no extra sign-in), every minute;
+    - with the lyrics sign-in (lyrics-library.py spotify-login): the whole playlist or album that is playing, once per 6 hours;
+    - the playlists you chose to keep (lyrics-library.py choose), every 6 hours.
+    """
+    QUEUE_EVERY, LISTS_EVERY = 60, 6 * 3600
+
+    def __init__(self, svc, agent=AGENT, log=print):
+        self.svc, self.agent_url, self.log = svc, agent, log
+        self.done = {}                                         # context id -> when it was last filled
+        self.queue_at = self.lists_at = 0.0
+        self.sp = None
+
+    def _agent_json(self, path):
+        with urllib.request.urlopen(self.agent_url + path, timeout=20) as r:
+            return json.loads(r.read().decode('utf-8') or 'null')
+
+    def _fill(self, songs, why):
+        from .fill import fetch_songs
+        todo = [x for x in songs if not self.svc.lib.has_synced(x['title'], x['artist'], x.get('duration'))]
+        if not todo:
+            return
+        n = fetch_songs(self.svc.lib, todo, log=lambda *_: None)
+        self.log(f'{why}: {len(todo)} songs asked, {n["synced"]} synced, {n["plain"]} plain, {n["none"]} not found, {n["failed"]} failed')
+
+    def queue(self):
+        st = self._agent_json('/api/controls/spotify/state')
+        if not isinstance(st, dict) or not st.get('connected'):
+            return
+        items = [st.get('current')] + list(st.get('queue') or [])
+        songs = [{'title': t['name'], 'artist': t.get('artist') or '', 'album': '', 'duration': None}
+                 for t in items if isinstance(t, dict) and t.get('name') and str(t.get('id', '')).startswith('spotify:track:')]
+        self._fill(songs, 'Spotify queue')
+
+    def spotify(self):
+        from . import playlists as pl
+        if self.sp is None:
+            self.sp = pl.Spotify()
+        if not self.sp.signed_in():
+            return
+        now = time.time()
+        if self.sp.can_see_playing():
+            ctx = self.sp.playing_context()
+            if ctx and now - self.done.get(ctx, 0) > self.LISTS_EVERY:
+                self.done[ctx] = now
+                kind, cid = ctx
+                songs = (self.sp.playlist_songs(cid) if kind == 'playlist' else self.sp.album_songs(cid) if kind == 'album'
+                         else self.sp.liked_songs())
+                self._fill(songs, f'playing {kind}')
+        if now - self.lists_at > self.LISTS_EVERY:
+            self.lists_at = now
+            for item in pl.watched():
+                self._fill(pl.songs_of(self.sp, item['id']), f'kept playlist "{item.get("name", item["id"])}"')
+
+    def run(self, stop):
+        stop.wait(20)                                          # let the phone's first lookups go first
+        while not stop.is_set():
+            for job in (self.queue, self.spotify):
+                try:
+                    job()
+                except upstream.Unreachable as e:
+                    self.log(f'lrclib.net unreachable: {e}')
+                except SystemExit as e:                        # not signed in, and the like
+                    self.log(str(e))
+                except Exception as e:                         # the agent or Spotify not answering: try again later
+                    self.log(f'{job.__name__}: {type(e).__name__}: {e}')
+            stop.wait(self.QUEUE_EVERY)
+
+
+def make_log(path):
+    def log(msg):
+        line = time.strftime('%Y-%m-%d %H:%M:%S ') + str(msg)
+        try:
+            if path.exists() and path.stat().st_size > 1_000_000:
+                path.replace(path.with_suffix('.old.log'))
+            with open(path, 'a', encoding='utf-8') as f:
+                f.write(line + '\n')
+        except OSError:
+            pass
+        try:
+            print(line, flush=True)
+        except (OSError, ValueError, AttributeError):           # pythonw: no console
+            pass
+    return log
+
+
+def serve(lib=None, port=PORT, lan=False, offline=False, relay=True, idle_exit=0, agent=AGENT, prefetch=True):
+    from .store import data_dir
+    log = make_log(data_dir() / 'server.log')
     try:
-        lock.bind(('127.0.0.1', LOCK_PORT))
-    except OSError:
-        print('The lyrics server (or the old relay) is already running.', file=sys.stderr)
+        lib = lib or Library()
+        svc = Service(lib, offline=offline)
+        httpd = Server(('0.0.0.0' if lan else '127.0.0.1', port), make_handler(svc))
+    except OSError as e:
+        log(f'Not started: port {port} is in use ({e}). Another lyrics server is probably running already.')
         return 1
-    svc = Service(lib or Library(), offline=offline)
-    httpd = ThreadingHTTPServer(('0.0.0.0' if lan else '127.0.0.1', port), make_handler(svc))
+    except Exception as e:
+        log(f'Not started: {type(e).__name__}: {e}')
+        raise
     httpd.daemon_threads = True
     stop = threading.Event()
     rel = Relay(svc, agent)
     if relay:
         threading.Thread(target=rel.run, args=(stop,), daemon=True).start()
+    if prefetch and not offline:
+        threading.Thread(target=Prefetcher(svc, agent, log).run, args=(stop,), daemon=True).start()
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    print(f'PhoneBox lyrics: http://{"0.0.0.0" if lan else "127.0.0.1"}:{port}/api  library {svc.lib.path}', flush=True)
+    log(f'Started: http://{"0.0.0.0" if lan else "127.0.0.1"}:{port}/api  library {svc.lib.path}  '
+        f'(full-text search {"on" if svc.lib.fts else "off: this Python has no FTS5"}, {"offline" if offline else "lrclib.net on"})')
     try:
         while not stop.is_set():
             time.sleep(5)
@@ -248,4 +349,75 @@ def serve(lib=None, port=PORT, lan=False, offline=False, relay=True, idle_exit=0
         pass
     stop.set()
     httpd.shutdown()
+    log('Stopped.')
     return 0
+
+
+def check(port=PORT, agent=AGENT):
+    """What is in the way, step by step, for when port 8766 does not answer."""
+    import platform, sqlite3
+    from .store import data_dir
+    ok = lambda b: 'OK  ' if b else 'FAIL'
+    print(f'Python {platform.python_version()} at {sys.executable}')
+    try:
+        c = sqlite3.connect(':memory:')
+        c.execute('CREATE VIRTUAL TABLE t USING fts5(a)')
+        fts = True
+    except sqlite3.OperationalError:
+        fts = False
+    print(f'{ok(True)} SQLite {sqlite3.sqlite_version}, full-text search (FTS5): {"yes" if fts else "no (search still works, slower)"}')
+    d = data_dir()
+    print(f'{ok(os.access(d, os.W_OK))} library folder {d}')
+    logf = d / 'server.log'
+    if logf.exists():
+        tail = logf.read_text(encoding='utf-8', errors='replace').splitlines()[-5:]
+        print('     last lines of server.log:\n       ' + '\n       '.join(tail))
+    s = socket.socket()
+    try:
+        s.bind(('127.0.0.1', port))
+        busy = False
+    except OSError:
+        busy = True
+    finally:
+        s.close()
+    up = None
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/library/stats', timeout=4) as r:
+            up = json.loads(r.read().decode('utf-8'))
+    except Exception as e:
+        err = e
+    if up:
+        print(f'{ok(True)} lyrics server answers on port {port}: {up.get("tracks")} songs, {up.get("synced")} synced')
+    elif busy:
+        print(f'{ok(False)} port {port} is taken by another program that is not the lyrics server ({err})')
+    else:
+        print(f'{ok(False)} nothing on port {port}: the lyrics server is not running. Start it:  python tools/lyrics-server.py')
+    l = socket.socket()
+    try:
+        l.bind(('127.0.0.1', LOCK_PORT))
+        old = False
+    except OSError:
+        old = not up
+    finally:
+        l.close()
+    if old:
+        print(f'{ok(False)} the OLD lyrics relay is still running (it holds port {LOCK_PORT}); it stops by itself after 20 idle minutes, '
+              'or end "pythonw.exe" in Task Manager')
+    try:
+        with urllib.request.urlopen(agent + '/api/controls/spotify/state', timeout=20) as r:
+            st = json.loads(r.read().decode('utf-8'))
+        print(f'{ok(True)} PhoneBox agent answers on {agent}; its Spotify connection: '
+              + ('connected' if st.get('connected') else 'not connected (queue look-ahead off)'))
+    except Exception as e:
+        print(f'{ok(False)} PhoneBox agent on {agent}: {e}')
+    try:
+        rec = upstream.get('Coney Island', 'Taylor Swift', None, 275)
+        print(f'{ok(bool(rec))} lrclib.net reachable from this computer' + ('' if rec else ' but returned nothing for the test song'))
+    except upstream.Unreachable as e:
+        print(f'{ok(False)} lrclib.net NOT reachable from this computer ({e}): only the library and your own syncs will work')
+    from . import playlists as pl
+    sp = pl.Spotify()
+    print(f'{ok(sp.signed_in())} lyrics sign-in to Spotify' + ('' if sp.signed_in() else ': not yet (python tools/lyrics-library.py spotify-login)')
+          + ('' if not sp.signed_in() or sp.can_see_playing() else ' (old sign-in without "what is playing": run spotify-login again)'))
+    w = pl.watched()
+    print(f'     playlists kept filled: {", ".join(x.get("name", x["id"]) for x in w) if w else "none yet (python tools/lyrics-library.py choose)"}')

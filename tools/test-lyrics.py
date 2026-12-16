@@ -25,6 +25,8 @@ def free_port():
 # ---- a stand-in LRCLIB with two versions of one made-up song
 FAKE_PORT = free_port()
 os.environ['PHONEBOX_LRCLIB'] = f'http://127.0.0.1:{FAKE_PORT}/api'
+os.environ['PHONEBOX_SPOTIFY_API'] = f'http://127.0.0.1:{FAKE_PORT}/v1/'          # the same stand-in plays Spotify's Web API
+os.environ['PHONEBOX_SPOTIFY_ACCOUNTS'] = f'http://127.0.0.1:{FAKE_PORT}'
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lyrics import playlists, server, store, upstream  # noqa: E402
 from lyrics.fill import export_lrc, fetch_songs, import_lrc  # noqa: E402
@@ -37,6 +39,17 @@ UPSTREAM = [
      'duration': 301.0, 'instrumental': False, 'plainLyrics': 'Live words', 'syncedLyrics': None},
 ]
 CALLS = []
+def sp_track(name, artist, ms):
+    return {'type': 'track', 'name': name, 'artists': [{'name': artist}], 'album': {'name': 'Studio'}, 'duration_ms': ms, 'uri': 'spotify:track:' + 'x' * 22}
+PID = 'P' * 22
+SPOTIFY = {
+    'me/playlists': ({'items': [{'id': PID, 'name': 'Road trip', 'tracks': {'total': 2}}], 'next': None}, 200),
+    f'playlists/{PID}/items': ({'items': [{'item': sp_track('Harbor Lights', 'The Paper Kites', 275000)},
+                                          {'item': sp_track('Unknown Song', 'Nobody', 200000)}], 'next': None}, 200),
+    'me/tracks': ({'items': [{'track': sp_track('Harbor Lights', 'The Paper Kites', 301000)}], 'next': None}, 200),
+    'me/player/currently-playing': ({'is_playing': True, 'context': {'type': 'playlist', 'uri': f'spotify:playlist:{PID}'},
+                                     'item': sp_track('Harbor Lights', 'The Paper Kites', 275000)}, 200),
+}
 
 
 class Fake(BaseHTTPRequestHandler):
@@ -53,6 +66,8 @@ class Fake(BaseHTTPRequestHandler):
             body, code = (hit[0], 200) if hit else ({'code': 404}, 404)
         elif u.path == '/api/search':
             body, code = [r for r in UPSTREAM if p.get('track_name', '').lower() in r['trackName'].lower()], 200
+        elif u.path.startswith('/v1/'):
+            body, code = SPOTIFY.get(u.path[4:], ({'error': 'nope'}, 404)) if self.headers.get('Authorization') == 'Bearer tok' else ({}, 401)
         else:
             body, code = {}, 404
         b = json.dumps(body).encode()
@@ -65,6 +80,9 @@ class Fake(BaseHTTPRequestHandler):
 
 # ---- a stand-in for the agent's webhook store (/api/push/<key>)
 PUSH = {}
+SPOTIFY_STATE = {'connected': True, 'current': {'id': 'spotify:track:' + 'a' * 22, 'name': 'Harbor Lights', 'artist': 'The Paper Kites'},
+                 'queue': [{'id': 'spotify:track:' + 'b' * 22, 'name': 'Unknown Song', 'artist': 'Nobody'},
+                           {'id': 'spotify:episode:' + 'c' * 22, 'name': 'A podcast', 'artist': 'Show'}]}
 
 
 class Agent(BaseHTTPRequestHandler):
@@ -76,6 +94,13 @@ class Agent(BaseHTTPRequestHandler):
         return u.path[len('/api/push/'):], dict(urllib.parse.parse_qsl(u.query))
 
     def do_GET(self):
+        if self.path.startswith('/api/controls/spotify/state'):
+            b = json.dumps(SPOTIFY_STATE).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return
         k, _ = self._key()
         if k not in PUSH:
             self.send_response(404)
@@ -199,8 +224,10 @@ class Files(unittest.TestCase):
         self.assertEqual((n['synced'], n['plain'], n['none']), (1, 1, 1))
         CALLS.clear()
         n = fetch_songs(lib, songs, log=lambda *_: None)
-        self.assertEqual((n['had'], n['skipped']), (1, 1))     # the plain one is asked again, the missing one is not
-        self.assertEqual(len([c for c in CALLS if c[1].get('track_name') == 'Unknown Song']), 0)
+        self.assertEqual((n['had'], n['skipped']), (1, 2))     # plain-only and missing songs are not asked again for 14 days
+        self.assertEqual(CALLS, [])
+        n = fetch_songs(lib, songs, retry_days=0, log=lambda *_: None)
+        self.assertEqual(n['skipped'], 0)
 
 
 class Server(unittest.TestCase):
@@ -296,6 +323,95 @@ class PhoneRoad(unittest.TestCase):
         res = self.result('s1')
         self.assertEqual(res['status'], 200)
         self.assertEqual(self.lib.get('Canción', 'Alguien', None, 200)['synced_lyrics'], lines)
+
+
+class NoFts(unittest.TestCase):
+    def test_search_without_fts5(self):
+        lib = store.Library(Path(tempfile.mkdtemp(dir=TMP)) / 'n.sqlite')
+        lib.put(UPSTREAM[0], 'lrclib', 101)
+        lib.fts = False                                    # as on a Python whose SQLite has no FTS5
+        self.assertEqual(len(lib.search('harbor paper')), 1)
+        self.assertEqual(lib.search('harbor nothing'), [])
+
+
+class Ahead(unittest.TestCase):
+    """Fetching ahead of time: the agent's queue, the playing playlist, the chosen playlists."""
+
+    def setUp(self):
+        self.lib = store.Library(Path(tempfile.mkdtemp(dir=TMP)) / 'a.sqlite')
+        self.svc = server.Service(self.lib)
+        self.logs = []
+        self.pf = server.Prefetcher(self.svc, f'http://127.0.0.1:{AGENT_PORT}', self.logs.append)
+
+    def sign_in(self, scope):
+        tok = Path(TMP) / 'spotify-token.json'
+        tok.write_text(json.dumps({'access_token': 'tok', 'refresh_token': 'r', 'expires_at': time.time() + 3000, 'client_id': 'cid', 'scope': scope}))
+        self.pf.sp = playlists.Spotify(token_file=tok)
+
+    def test_queue_needs_no_sign_in(self):
+        self.pf.queue()
+        self.assertIsNotNone(self.lib.get('Harbor Lights', 'The Paper Kites', None, 275))
+        self.assertTrue(self.lib.missed_recently('Unknown Song', 'Nobody', None))
+        self.assertFalse(any('podcast' in str(c).lower() for c in CALLS))
+        CALLS.clear()
+        self.pf.queue()                                     # the next minute: nothing new to ask
+        self.assertEqual(CALLS, [])
+
+    def test_playing_playlist_and_kept_lists(self):
+        self.sign_in('playlist-read-private user-library-read user-read-currently-playing')
+        playlists.set_watched([{'id': 'liked', 'name': 'Liked Songs'}])
+        self.pf.spotify()
+        self.assertTrue(any('playing playlist' in l for l in self.logs), self.logs)
+        self.assertTrue(any('Liked Songs' in l for l in self.logs), self.logs)
+        self.assertIsNotNone(self.lib.get('Harbor Lights', 'The Paper Kites', None, 275))   # from the playlist
+        self.assertIsNotNone(self.lib.get('Harbor Lights', 'The Paper Kites', None, 301))   # the live one, from Liked Songs
+        n = len(self.logs)
+        self.pf.spotify()                                   # within 6 hours: not again
+        self.assertEqual(len(self.logs), n)
+        playlists.set_watched([])
+
+    def test_old_sign_in_without_playing_right(self):
+        self.sign_in('playlist-read-private')
+        self.pf.spotify()
+        self.assertFalse(any('playing' in l for l in self.logs))
+
+    def test_choose_set(self):
+        tok = Path(TMP) / 'spotify-token.json'
+        tok.write_text(json.dumps({'access_token': 'tok', 'refresh_token': 'r', 'expires_at': time.time() + 3000, 'client_id': 'cid', 'scope': ''}))
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        out = subprocess.run([sys.executable, os.path.join(here, 'lyrics-library.py'), '--db', str(Path(TMP) / 'c.sqlite'), 'choose',
+                              '--set', 'road', 'liked'], capture_output=True, text=True, env=os.environ, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('Road trip, Liked Songs', out.stdout)
+        self.assertEqual([w['id'] for w in playlists.watched()], [PID, 'liked'])
+        self.assertIn('new synced: 1', out.stdout)
+        playlists.set_watched([])
+
+
+class Start(unittest.TestCase):
+    def test_second_copy_and_check(self):
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        port = free_port()
+        cmd = [sys.executable, os.path.join(here, 'lyrics-server.py'), '--port', str(port), '--offline', '--no-relay']
+        first = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=os.environ)
+        try:
+            for _ in range(50):
+                try:
+                    urllib.request.urlopen(f'http://127.0.0.1:{port}/api/library/stats', timeout=1)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            second = subprocess.run(cmd, capture_output=True, text=True, env=os.environ, timeout=30)
+            self.assertEqual(second.returncode, 1)
+            self.assertIn('in use', second.stdout + second.stderr)
+            chk = subprocess.run(cmd[:2] + ['--port', str(port), '--check'], capture_output=True, text=True, env=os.environ, timeout=60)
+            self.assertIn(f'lyrics server answers on port {port}', chk.stdout, chk.stdout + chk.stderr)
+            self.assertIn('Started:', (Path(TMP) / 'server.log').read_text(encoding='utf-8'))
+        finally:
+            first.terminate()
+            first.wait(10)
 
 
 if __name__ == '__main__':

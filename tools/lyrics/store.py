@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS tracks (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS tracks_source ON tracks(source, source_id) WHERE source_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS tracks_keys ON tracks(track_key, artist_key, duration);
+-- FTS
 CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(track_name, artist_name, album_name, content='tracks', content_rowid='id',
   tokenize='unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS tracks_ai AFTER INSERT ON tracks BEGIN
@@ -176,7 +177,14 @@ class Library:
         self._lock = threading.RLock()
         with self._lock:
             self._db.execute('PRAGMA journal_mode=WAL')
-            self._db.executescript(SCHEMA)
+            base, fts = SCHEMA.split('-- FTS\n', 1)
+            fts, rest = fts.split('-- songs looked up', 1)
+            self._db.executescript(base + '-- songs looked up' + rest)
+            try:                                      # full-text search; some Python builds have SQLite without FTS5
+                self._db.executescript(fts)
+                self.fts = True
+            except sqlite3.OperationalError:
+                self.fts = False
 
     def close(self):
         self._db.close()
@@ -229,9 +237,14 @@ class Library:
         toks = re.findall(r'\w+', unicodedata.normalize('NFKC', words), flags=re.U)
         if not toks:
             return []
-        match = ' '.join('"%s"*' % t.replace('"', '') for t in toks[:12])
-        rows = self._q('SELECT t.* FROM tracks_fts f JOIN tracks t ON t.id = f.rowid WHERE tracks_fts MATCH ? ORDER BY bm25(tracks_fts) LIMIT ?',
-                       (match, max(limit * 3, 30)))
+        if self.fts:
+            match = ' '.join('"%s"*' % t.replace('"', '') for t in toks[:12])
+            rows = self._q('SELECT t.* FROM tracks_fts f JOIN tracks t ON t.id = f.rowid WHERE tracks_fts MATCH ? ORDER BY bm25(tracks_fts) LIMIT ?',
+                           (match, max(limit * 3, 30)))
+        else:                                         # no FTS5: every word must appear in the title, artist or album keys
+            keys = [_fold(t) for t in toks[:6] if _fold(t)]
+            where = ' AND '.join(["(track_key || ' ' || artist_key || ' ' || lower(album_name)) LIKE ?"] * len(keys)) or '1'
+            rows = self._q(f'SELECT * FROM tracks WHERE {where} LIMIT ?', (*('%' + k + '%' for k in keys), max(limit * 3, 30)))
         if track:
             tk = title_key(track)
             rows = [r for r in rows if r['track_key'] == tk] or rows
@@ -247,7 +260,7 @@ class Library:
     def stats(self):
         r = self._q("""SELECT count(*) n, sum(synced_lyrics IS NOT NULL) synced, sum(synced_lyrics IS NULL AND plain_lyrics IS NOT NULL) plain,
                        sum(has_word_sync) words, sum(source='user') mine FROM tracks""")[0]
-        return {'tracks': r['n'], 'synced': r['synced'] or 0, 'plainOnly': r['plain'] or 0, 'wordSynced': r['words'] or 0,
+        return {'fullTextSearch': self.fts, 'tracks': r['n'], 'synced': r['synced'] or 0, 'plainOnly': r['plain'] or 0, 'wordSynced': r['words'] or 0,
                 'syncedByYou': r['mine'] or 0, 'misses': self._q('SELECT count(*) FROM misses')[0][0], 'file': self.path}
 
     # ---- writing

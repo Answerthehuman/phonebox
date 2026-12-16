@@ -285,3 +285,15 @@ Run `python tools/install-shortcuts.py` once on each computer to add the relay s
 - Checked here: `python tools/test-lyrics.py` (12 tests, stand-in LRCLIB and agent), and the panel in the web demo (word highlight, the
   editor from plain lyrics to saved synced lines). **Not yet checked on the phone, against the real agent, lrclib.net or Spotify.**
   Needs the new APK on the phone for the phone-side parts. How to use it: [docs/LYRICS.md](docs/LYRICS.md).
+
+## Patch 14b: lyrics fetched ahead of time, playlists kept filled, server start problems found
+
+- **Ahead of time**: the lyrics server fetches lyrics for the next songs in Spotify's queue (from the agent's own Spotify connection, no extra
+  sign-in), the whole playlist that is playing (with the lyrics sign-in, which now also asks to see what is playing) and the playlists chosen
+  with `lyrics-library.py choose` (kept filled, checked every 6 hours). Plain-only and missing songs are asked again after 14 days, not every run.
+- **Why port 8766 may not answer, and fixes**: an old relay still running made the new server quit at start (the server no longer depends on the
+  relay's lock); Python builds whose SQLite has no FTS5 made it crash (search now falls back); on Windows a second copy could share the port
+  (now refused). Under `pythonw` nothing was visible: the server writes `server.log` next to the library, and `lyrics-server.py --check`
+  goes through every step (Python, folder, port, old relay, agent, lrclib.net, Spotify sign-in) and says what is wrong.
+- Checked here: `python tools/test-lyrics.py` (18 tests, with stand-ins for LRCLIB, the agent and Spotify's Web API). **Not checked on the
+  laptop or the phone**: this cloud session cannot use a Windows computer.

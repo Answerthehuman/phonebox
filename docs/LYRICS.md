@@ -25,6 +25,19 @@ http://127.0.0.1:8766/api/get?track_name=Coney%20Island&artist_name=Taylor%20Swi
 
 `--offline` never asks lrclib.net; `--lan` also answers other devices on your network (reading only).
 
+**Port 8766 does not answer?** Run `python tools/lyrics-server.py --check`. It checks Python, the library folder, the port, an old relay
+still holding its place, the agent, lrclib.net and the Spotify sign-in, and shows the last lines of `server.log` (next to the library).
+Under `pythonw` (the shortcut, the .bat) the server has no window, so that log is where its errors go.
+
+## Fetched ahead of time
+
+While it runs, the server fetches lyrics before you need them (one lrclib.net request a second at most):
+
+- **the next songs in Spotify's queue**, read from PhoneBox's own Spotify connection: no extra sign-in. That connection can see what is
+  playing but the agent passes on only the current song and the queue (names, no lengths), not the playlist itself;
+- with the lyrics sign-in below: **the whole playlist (or album, or Liked Songs) that is playing**, once per 6 hours;
+- **the playlists you choose to keep filled at all times**, every 6 hours, so new songs added to them get lyrics too.
+
 ## Fill it from your playlists
 
 Once: in https://developer.spotify.com/dashboard open the app whose Client ID is in PhoneBox's settings (or make one), and add the
@@ -32,11 +45,13 @@ Redirect URI `http://127.0.0.1:8767/callback`. Then:
 
 ```
 python tools/lyrics-library.py spotify-login
-python tools/lyrics-library.py fetch --playlist "Road trip" --liked
-python tools/lyrics-library.py fetch --all-playlists
+python tools/lyrics-library.py choose                       # numbered list of your playlists: pick the ones to keep filled
+python tools/lyrics-library.py choose --set "Road trip" liked
+python tools/lyrics-library.py fetch --playlist "Road trip"  # a one-off fetch, without keeping it
 ```
 
-The sign-in asks only to read your playlists and Liked Songs (PhoneBox's own Spotify connection cannot read playlists). Each song is
+The sign-in uses the same Client ID, but asks for read-only rights PhoneBox's own connection does not have: your playlists, Liked Songs,
+and what is playing. Signed in before this version? Run `spotify-login` again so it can see the playing playlist. Each song is
 asked for once, at most one request a second; songs lrclib.net does not have are not asked again for 14 days (`--retry` overrides).
 
 Without the Spotify sign-in: export a playlist as CSV (for example with Exportify) or use Spotify's account-data download, then

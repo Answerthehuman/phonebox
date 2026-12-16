@@ -28,7 +28,7 @@ def _get(path, params, timeout=12):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode('utf-8') or 'null')
     except urllib.error.HTTPError as e:
-        if e.code == 404:
+        if e.code in (400, 404):           # 400: LRCLIB wants a length for /get; treated as "not found" here
             return None
         raise Unreachable('HTTP %d' % e.code)
     except (OSError, ValueError) as e:
@@ -63,7 +63,7 @@ def find(track, artist, album=None, duration=None):
     """The record for one song: `get` (strict: album and length), then `search` (forgiving), as the Music page does."""
     from .store import clean_artist, clean_title
     t, a = clean_title(track), clean_artist(artist)
-    rec = get(t, a, album, duration)
+    rec = get(t, a, album, duration) if duration else None    # /get needs the length; without it, search
     if rec and (rec.get('syncedLyrics') or rec.get('plainLyrics') or rec.get('instrumental')):
         return rec
     return best(search(t, a), duration) or rec
